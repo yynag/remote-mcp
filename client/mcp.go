@@ -11,11 +11,17 @@ import (
 )
 
 const (
-	sessionReadMaxBytes  = 64 * 1024
-	sessionReadMaxWaitMS = 30_000
+	sessionReadDefaultBytes = 64 * 1024
+	sessionReadMaxBytes     = 1024 * 1024
+	sessionReadMaxTimeoutMS = 60_000
+	sessionReadMaxSettleMS  = 5_000
 )
 
-var version = "1.0.0"
+var version = "1.1.0"
+
+const serverInstructions = "remote-mcp connects to remote instances. Use exec_run for one-off commands. " +
+	"Interactive PTY sessions preserve process state; reuse running sessions, keep the number small, " +
+	"and close sessions you no longer need. Session output is read incrementally by byte offset."
 
 type toolArguments struct {
 	InstanceID   string `json:"instance_id"`
@@ -23,7 +29,7 @@ type toolArguments struct {
 	Cwd          string `json:"cwd"`
 	TimeoutMS    int64  `json:"timeout_ms"`
 	JobID        string `json:"job_id"`
-	Offset       int64  `json:"offset"`
+	Offset       *int64 `json:"offset"`
 	StdoutOffset *int64 `json:"stdout_offset"`
 	StderrOffset *int64 `json:"stderr_offset"`
 	Path         string `json:"path"`
@@ -35,12 +41,19 @@ type toolArguments struct {
 	ChunkSize    int64  `json:"chunk_size"`
 	Concurrency  int    `json:"concurrency"`
 
-	Args      []string `json:"args"`
-	Input     string   `json:"input"`
-	SessionID string   `json:"session_id"`
-	MaxBytes  int      `json:"max_bytes"`
-	WaitMS    int64    `json:"wait_ms"`
-	StripANSI bool     `json:"strip_ansi"`
+	Args               []string          `json:"args"`
+	Input              string            `json:"input"`
+	SessionID          string            `json:"session_id"`
+	Cols               *int              `json:"cols"`
+	Rows               *int              `json:"rows"`
+	Env                map[string]string `json:"env"`
+	IdleTimeoutSeconds *int              `json:"idle_timeout_seconds"`
+	RetentionSeconds   *int              `json:"retention_seconds"`
+	OutputLimitBytes   *int              `json:"output_limit_bytes"`
+	MaxBytes           int               `json:"max_bytes"`
+	SettleMS           int64             `json:"settle_ms"`
+	SinceLast          bool              `json:"since_last"`
+	StripANSI          bool              `json:"strip_ansi"`
 }
 
 type toolDefinition struct {
@@ -59,11 +72,11 @@ var toolDefinitions = []toolDefinition{
 	{"job_output", "Read stdout and stderr from the specified byte offsets. If only offset is provided, it is used for both streams; stream-specific offsets override it.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"job_id":{"type":"string","minLength":1},"offset":{"type":"integer","minimum":0},"stdout_offset":{"type":"integer","minimum":0},"stderr_offset":{"type":"integer","minimum":0}},"required":["instance_id","job_id"],"additionalProperties":false}`},
 	{"job_cancel", "Request graceful job termination. The server escalates to forced termination if the job does not exit.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"job_id":{"type":"string","minLength":1}},"required":["instance_id","job_id"],"additionalProperties":false}`},
 	{"job_kill", "Forcefully terminate the job process.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"job_id":{"type":"string","minLength":1}},"required":["instance_id","job_id"],"additionalProperties":false}`},
-	{"session_create", "Start a program with separate arguments in a remote 120x40 PTY. Use exec_run for one-off commands.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"command":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"}},"required":["instance_id","command"],"additionalProperties":false}`},
-	{"session_write", "Write input to a remote PTY. Append \\n on Unix or \\r on Windows to submit a command.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"input":{"type":"string"}},"required":["instance_id","session_id","input"],"additionalProperties":false}`},
-	{"session_read", "Read PTY output incrementally by byte offset; resume at next_offset. wait_ms defaults to 0; use 500-2000 to wait. Enable strip_ansi only as needed.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"offset":{"type":"integer","minimum":0,"default":0},"max_bytes":{"type":"integer","minimum":0,"default":65536,"description":"0 uses the default; capped at 65536."},"wait_ms":{"type":"integer","minimum":0,"default":0,"description":"Capped at 30000."},"strip_ansi":{"type":"boolean","default":false}},"required":["instance_id","session_id"],"additionalProperties":false}`},
+	{"session_create", "Start a program with separate arguments in a remote PTY. Use exec_run for one-off commands; reuse running sessions and close sessions you no longer need.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"command":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"cols":{"type":"integer","minimum":1,"maximum":65535,"default":120},"rows":{"type":"integer","minimum":1,"maximum":65535,"default":40},"env":{"type":"object","additionalProperties":{"type":"string"}},"idle_timeout_seconds":{"type":"integer","minimum":0,"maximum":604800,"default":1800,"description":"Set to 0 to disable idle reaping."},"retention_seconds":{"type":"integer","minimum":0,"maximum":604800,"default":600,"description":"Set to 0 to remove the session as soon as its final output has been drained."},"output_limit_bytes":{"type":"integer","minimum":4096,"maximum":16777216,"default":1048576}},"required":["instance_id","command"],"additionalProperties":false}`},
+	{"session_write", "Write input to a remote PTY. Append \\n on Unix or \\r on Windows to submit a command. Close sessions you no longer need.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"input":{"type":"string"}},"required":["instance_id","session_id","input"],"additionalProperties":false}`},
+	{"session_read", "Read PTY output incrementally by byte offset; resume at next_offset. pending_bytes counts buffered bytes after next_offset. timeout_ms waits for new output; settle_ms returns after that much output silence. Enable strip_ansi only as needed.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"offset":{"type":"integer","minimum":0,"description":"Absolute byte offset; takes precedence over since_last and does not move the cursor."},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576,"default":65536},"timeout_ms":{"type":"integer","minimum":0,"maximum":60000,"default":0,"description":"Set to 0 to read immediately."},"settle_ms":{"type":"integer","minimum":0,"maximum":5000,"default":0,"description":"When waiting, return after this much output silence within timeout_ms."},"since_last":{"type":"boolean","default":false,"description":"Continue from the session's shared cursor instead of byte 0."},"strip_ansi":{"type":"boolean","default":false}},"required":["instance_id","session_id"],"additionalProperties":false}`},
 	{"session_close", "Close a remote PTY session and attempt to terminate its process tree.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1}},"required":["instance_id","session_id"],"additionalProperties":false}`},
-	{"session_list", "List PTY sessions on the instance.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1}},"required":["instance_id"],"additionalProperties":false}`},
+	{"session_list", "List PTY sessions on the instance, including running sessions and recently exited sessions still within their retention period.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1}},"required":["instance_id"],"additionalProperties":false}`},
 	{"file_stat", "Get remote file metadata, optionally including its SHA-256 hash.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"sha256":{"type":"boolean"}},"required":["instance_id","path"],"additionalProperties":false}`},
 	{"file_list", "List the contents of a remote directory.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["instance_id","path"],"additionalProperties":false}`},
 	{"file_upload", "Upload a file in 5 MiB chunks with up to four concurrent transfers. Confirm the remote destination is trusted before uploading.", `{"type":"object","properties":{"instance_id":{"type":"string","minLength":1},"local_path":{"type":"string","minLength":1},"remote_path":{"type":"string","minLength":1},"transfer_id":{"type":"string"},"overwrite":{"type":"boolean"},"chunk_size":{"type":"integer","const":5242880,"default":5242880},"concurrency":{"type":"integer","const":4,"default":4}},"required":["instance_id","local_path","remote_path"],"additionalProperties":false}`},
@@ -77,6 +90,7 @@ func NewMCPServer(bridge *Bridge) *mcpserver.MCPServer {
 	server := mcpserver.NewMCPServer("remote-mcp", version,
 		mcpserver.WithRecovery(),
 		mcpserver.WithInputSchemaValidation(),
+		mcpserver.WithInstructions(serverInstructions),
 	)
 	for _, definition := range toolDefinitions {
 		tool := mcp.NewToolWithRawSchema(definition.name, definition.description, json.RawMessage(definition.schema))
@@ -127,7 +141,11 @@ func runTool(ctx context.Context, bridge *Bridge, name string, input map[string]
 		return bridge.transfer(ctx, transferArgs, "download")
 	}
 	if name == "job_output" {
-		stdoutOffset, stderrOffset := args.Offset, args.Offset
+		offset := int64(0)
+		if args.Offset != nil {
+			offset = *args.Offset
+		}
+		stdoutOffset, stderrOffset := offset, offset
 		if args.StdoutOffset != nil {
 			stdoutOffset = *args.StdoutOffset
 		}
@@ -144,10 +162,13 @@ func runTool(ctx context.Context, bridge *Bridge, name string, input map[string]
 		return bridge.Request(ctx, args.InstanceID, "transfer.cancel", map[string]any{"transfer_id": args.TransferID})
 	}
 	if name == "session_read" {
-		if args.MaxBytes <= 0 || args.MaxBytes > sessionReadMaxBytes {
+		if args.MaxBytes <= 0 {
+			args.MaxBytes = sessionReadDefaultBytes
+		} else if args.MaxBytes > sessionReadMaxBytes {
 			args.MaxBytes = sessionReadMaxBytes
 		}
-		args.WaitMS = min(max(args.WaitMS, 0), sessionReadMaxWaitMS)
+		args.TimeoutMS = min(max(args.TimeoutMS, 0), sessionReadMaxTimeoutMS)
+		args.SettleMS = min(max(args.SettleMS, 0), sessionReadMaxSettleMS)
 	}
 	method, params, err := requestForTool(name, args)
 	if err != nil {
@@ -174,14 +195,37 @@ func requestForTool(name string, args toolArguments) (string, map[string]any, er
 		if args.Cwd != "" {
 			params["cwd"] = args.Cwd
 		}
+		if args.Cols != nil {
+			params["cols"] = *args.Cols
+		}
+		if args.Rows != nil {
+			params["rows"] = *args.Rows
+		}
+		if args.Env != nil {
+			params["env"] = args.Env
+		}
+		if args.IdleTimeoutSeconds != nil {
+			params["idle_timeout_seconds"] = *args.IdleTimeoutSeconds
+		}
+		if args.RetentionSeconds != nil {
+			params["retention_seconds"] = *args.RetentionSeconds
+		}
+		if args.OutputLimitBytes != nil {
+			params["output_limit_bytes"] = *args.OutputLimitBytes
+		}
 		return "session.create", params, nil
 	case "session_write":
 		return "session.write", map[string]any{"session_id": args.SessionID, "input": args.Input}, nil
 	case "session_read":
-		return "session.read", map[string]any{
-			"session_id": args.SessionID, "offset": args.Offset, "max_bytes": args.MaxBytes,
-			"wait_ms": args.WaitMS, "strip_ansi": args.StripANSI,
-		}, nil
+		params := map[string]any{
+			"session_id": args.SessionID, "max_bytes": args.MaxBytes,
+			"timeout_ms": args.TimeoutMS, "settle_ms": args.SettleMS,
+			"since_last": args.SinceLast, "strip_ansi": args.StripANSI,
+		}
+		if args.Offset != nil {
+			params["offset"] = *args.Offset
+		}
+		return "session.read", params, nil
 	case "session_close":
 		return "session.close", map[string]any{"session_id": args.SessionID}, nil
 	case "session_list":

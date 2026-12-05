@@ -102,11 +102,11 @@ MCP Host 的 stdio 配置：
 | 作业 | `job_output` | 按字节偏移增量读取 stdout 和 stderr，续读使用 `stdout_next_offset` 和 `stderr_next_offset`。 |
 | 作业 | `job_cancel` | 请求优雅终止；作业未退出时由 server 升级为强制终止。 |
 | 作业 | `job_kill` | 强制终止作业进程。 |
-| 会话 | `session_create` | 在 120×40 PTY 中启动 `command`，可选 `args` 和 `cwd`，返回 `session_id`。 |
-| 会话 | `session_write` | 向会话写入 `input`；提交命令时 Unix 追加 `\n`，Windows 追加 `\r`。 |
-| 会话 | `session_read` | 按字节偏移读取 PTY 输出，可选 `wait_ms` 和 `strip_ansi`。 |
-| 会话 | `session_close` | 关闭会话并尽力清理其进程。 |
-| 会话 | `session_list` | 列出实例上运行中及仍在保留期内的会话。 |
+| 会话 | `session_create` | 在远端 PTY 中启动 `command`，可选 `args`、`cwd`、`cols`/`rows`、`env`、`idle_timeout_seconds`、`retention_seconds`、`output_limit_bytes`；返回实际生效配置。 |
+| 会话 | `session_write` | 向会话写入 `input`；在 `input` 末尾追加 `\n`（Unix）或 `\r`（Windows）提交命令。 |
+| 会话 | `session_read` | 按字节偏移或共享游标读取 PTY 输出，可选 `timeout_ms`、`settle_ms`、`since_last`、`strip_ansi`；返回 `pending_bytes`。 |
+| 会话 | `session_close` | 关闭会话、终止进程树并立即移出列表。 |
+| 会话 | `session_list` | 列出运行中及保留期内的会话，含参数、尺寸、状态与缓冲字节数。 |
 | 文件 | `file_stat` | 获取远端文件元数据，可选计算 SHA-256。 |
 | 文件 | `file_list` | 列出远端目录内容。 |
 | 文件 | `file_upload` | 将本地文件上传到远端路径。 |
@@ -149,17 +149,21 @@ MCP Host 的 stdio 配置：
 
 | 工具 | 用法 |
 | --- | --- |
-| `session_create` | 在远端 120×40 伪终端（PTY）中启动 `command`，可选 `args`（参数数组）和 `cwd`，返回 `session_id`。 |
-| `session_write` | 向 `session_id` 写入 `input`，返回 `bytes_written`。提交命令时 Unix 追加 `\n`，Windows 追加 `\r`。 |
-| `session_read` | 从 `session_id` 的字节偏移 `offset`（默认 `0`）读取输出。续读时把上次的 `next_offset` 作为新的 `offset`；`max_bytes` 默认且最多为 64 KiB。 |
-| `session_close` | 按 `session_id` 关闭会话并尽力清理进程；`cleanup_incomplete=true` 表示清理不完整。 |
-| `session_list` | 列出实例上运行中及仍在保留期内的会话，并返回状态。 |
+| `session_create` | 在远端 PTY 中启动 `command`。可选 `args`、`cwd`、`cols`/`rows`（默认 120/40，范围 1–65535）、`env`、`idle_timeout_seconds`（默认 1800，0 关闭空闲回收）、`retention_seconds`（默认 600，0 表示最终输出排空后立即删除）、`output_limit_bytes`（默认 1048576，范围 4096–16777216）；返回实际生效配置。 |
+| `session_write` | 向 `session_id` 写入 `input`，返回 `bytes_written`。提交命令时在 `input` 末尾追加 `\n`（Unix）或 `\r`（Windows）。 |
+| `session_read` | 读取 `session_id` 的输出。`offset` 可选；显式提供时优先于 `since_last`，且不移动游标。`since_last` 从会话共享游标继续，同一会话同时只允许一个游标读（`SESSION_CURSOR_BUSY`）。`max_bytes` 默认 65536、上限 1048576；`timeout_ms` 默认 0、上限 60000；`settle_ms` 默认 0、上限 5000。续读时把上次的 `next_offset` 作为新的 `offset`。响应中的 `pending_bytes` 表示 `next_offset` 之后仍未读取的缓冲字节数。 |
+| `session_close` | 关闭会话并终止其进程树，最多等待 3 秒进程退出，然后立即移出列表；`cleanup_incomplete=true` 表示清理不完整。自然退出按 `retention_seconds` 保留。 |
+| `session_list` | 列出运行中及保留期内的会话，包含 `args`、`cwd`、`cols`、`rows`、`running`、`exit_code`、`created_at`、`last_active`、`buffered_bytes`；响应包含 `count`。 |
 
-`wait_ms` 默认 `0`（不等待），需要等待新输出时建议 `500`～`2000` 毫秒，最长 `30000` 毫秒；有新输出、发生截断或会话不再运行时会提前返回。若请求偏移早于缓存起点，响应以 `truncated=true` 和 `base_offset` 标明。`strip_ansi` 默认 `false`；开启后按响应分块过滤，跨块的 ANSI 转义序列可能残留，`next_offset` 仍按原始字节推进。
+`env` 与继承环境合并，同名覆盖；`TERM` 缺失时默认为 `xterm-256color`。`env` 覆盖 `PATH` 时，裸 `command` 会按该 PATH 解析（相对项按 `cwd` 解析）；Unix 还要求普通文件且带执行位，Windows 使用 `PATHEXT`（默认 `.COM;.EXE;.BAT;.CMD`）。包含路径分隔符的 `command` 原样使用。
 
-会话空闲 30 分钟后由巡检回收；只有实际读到或写入字节才刷新空闲时间。会话结束后保留 10 分钟供续读。每实例最多 8 个会话，启动中、运行中、关闭中和保留的已结束会话都占名额；满额时先淘汰最早结束的会话，若仍满则拒绝创建。会话属于实例，不按 client 隔离：同一实例的所有 client 均可查看、读取、写入和关闭会话。
+`session_read` 等待语义：`settle_ms=0` 时，有任意可读输出、发生截断、会话结束或 `timeout_ms` 到期即返回；`settle_ms>0` 时，在 `timeout_ms` 预算内等待输出静默达到该时长，达到 `max_bytes` 或会话结束时提前返回。空读和等待不刷新空闲计时；返回实际数据的读会刷新。会话仍可能继续输出时，分页不会切断完整的 UTF-8 字符；当 `max_bytes` 小于单个字符或会话已结束时，允许返回部分字符以保证推进。若请求偏移早于缓存起点，响应以 `truncated=true` 和 `base_offset` 标明。`strip_ansi` 默认 `false`；开启后按响应分块过滤，跨块的 ANSI 转义序列可能残留，`next_offset` 仍按原始字节推进。
 
-Windows 使用 ConPTY，最低支持 Windows 10 1809 / Windows Server 2019。已在 Windows 11 + PowerShell 7 上验证创建、读写、自然退出码、输出积压时关闭、配额与后台子进程回收；关闭会话时通过 Job Object 终止进程树。PowerShell `Start-Process` 默认经 shell 启动的进程可能不在该 Job 中，需要时使用 `-NoNewWindow` 或自行管理。其他 Windows 版本未实测。Unix 关闭时会尽力清理同一终端会话（SID）中的进程，但不保证清理主动调用 `setsid` 脱离的进程。
+会话在各自的空闲超时后由巡检回收（默认 30 分钟；0 表示关闭该行为）；只有实际读到或写入字节才刷新空闲时间。会话结束后按各自的保留期保留（默认 10 分钟；0 表示最终输出排空后立即删除）供续读。巡检每 10 秒运行一次。每实例最多 8 个会话，启动中、运行中、关闭中和保留的已结束会话都占名额；满额时先淘汰最早结束的会话，若仍满则拒绝创建。会话属于实例，不按 client 隔离：同一实例的所有 client 均可查看、读取、写入和关闭会话。
+
+输出缓冲上限为会话级 `output_limit_bytes`（默认 1 MiB，最大 16 MiB）；偏移始终指向完整字节流，`base_offset` 表示保留输出的起点。
+
+Windows 使用 ConPTY，最低支持 Windows 10 1809 / Windows Server 2019。已在 Windows 11 + PowerShell 7 上验证创建、读写、自然退出码、输出积压时关闭、配额与后台子进程回收；关闭会话时通过 Job Object 终止进程树。Windows `COORD` 为有符号 16 位，因此实际终端尺寸上限为 32767（共享 schema 仍允许到 65535），更大的值在 Windows 上会被拒绝。环境覆盖以 UTF-16 环境块传入，`PATH` 覆盖使用 `PATHEXT`。PowerShell `Start-Process` 默认经 shell 启动的进程可能不在该 Job 中，需要时使用 `-NoNewWindow` 或自行管理。其他 Windows 版本未实测。Unix 关闭时会尽力清理同一终端会话（SID）中的进程，但不保证清理主动调用 `setsid` 脱离的进程。
 
 ## 构建和测试
 

@@ -22,6 +22,9 @@ import (
 
 const unixTerminalWriteTimeout = 5 * time.Second
 
+// terminalSizeLimit is the largest PTY dimension Unix can represent.
+const terminalSizeLimit = maxTerminalSize
+
 var errCleanupIncomplete = incompleteTerminalCleanup{}
 
 type unixTerminal struct {
@@ -38,13 +41,15 @@ type unixTerminal struct {
 	closeErr    error
 }
 
-func newTerminal(command string, args []string, cwd string) (terminal, error) {
+func newTerminal(command string, args []string, cwd string, opts terminalOptions) (terminal, error) {
 	if command == "" {
 		return nil, errors.New("command must not be empty")
 	}
-	cmd := exec.Command(command, args...)
+	cmd := exec.Command(resolveCommand(command, cwd, opts.Env), args...)
+	cmd.Args[0] = command
 	cmd.Dir = cwd
-	master, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: terminalCols, Rows: terminalRows})
+	cmd.Env = mergedEnvironment(opts.Env)
+	master, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(opts.Cols), Rows: uint16(opts.Rows)})
 	if err != nil {
 		return nil, err
 	}

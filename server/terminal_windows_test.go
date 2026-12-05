@@ -27,6 +27,23 @@ const (
 	windowsTerminalOutputLine  = "0123456789"
 )
 
+func TestWindowsTerminalSizeLimit(t *testing.T) {
+	if maxTerminalSize != 65535 || terminalSizeLimit != 32767 {
+		t.Fatalf("unexpected terminal size limits: protocol=%d platform=%d", maxTerminalSize, terminalSizeLimit)
+	}
+	atLimit := 32767
+	if _, err := sessionConfigFromParams(sessionCreateParams{Command: "test", Cols: &atLimit, Rows: &atLimit}); err != nil {
+		t.Fatalf("COORD limit should be accepted: %v", err)
+	}
+	tooLarge := 32768
+	if _, err := sessionConfigFromParams(sessionCreateParams{Command: "test", Cols: &tooLarge}); err == nil || !strings.Contains(err.Error(), "32767") {
+		t.Fatalf("cols above the COORD limit should report 32767: %v", err)
+	}
+	if _, err := sessionConfigFromParams(sessionCreateParams{Command: "test", Rows: &tooLarge}); err == nil || !strings.Contains(err.Error(), "32767") {
+		t.Fatalf("rows above the COORD limit should report 32767: %v", err)
+	}
+}
+
 func TestWindowsTerminalRoundTrip(t *testing.T) {
 	cwd := t.TempDir()
 	args := []string{"", "two words", `a\"b`, `tail space\`, "\u03bb"}
@@ -193,7 +210,7 @@ func startWindowsTestTerminal(t *testing.T, cwd, mode string, args ...string) te
 		t.Fatal(err)
 	}
 	argv := append([]string{"-test.run=^TestWindowsTerminalHelper$", "--", mode}, args...)
-	term, err := newTerminal(exe, argv, cwd)
+	term, err := newTerminal(exe, argv, cwd, terminalOptions{Cols: terminalCols, Rows: terminalRows})
 	if err != nil {
 		t.Fatal(err)
 	}

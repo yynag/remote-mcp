@@ -433,10 +433,10 @@ func requestBudget(method string, params json.RawMessage) time.Duration {
 		return time.Duration(command.TimeoutMS)*time.Millisecond + 15*time.Second
 	case "session.read":
 		var read struct {
-			WaitMS int64 `json:"wait_ms"`
+			TimeoutMS int64 `json:"timeout_ms"`
 		}
 		_ = json.Unmarshal(params, &read)
-		return max(defaultBudget, time.Duration(read.WaitMS)*time.Millisecond+15*time.Second)
+		return max(defaultBudget, time.Duration(read.TimeoutMS)*time.Millisecond+15*time.Second)
 	default:
 		return defaultBudget
 	}

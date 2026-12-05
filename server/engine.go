@@ -36,7 +36,18 @@ func NewEngine(id, guide string) *Engine {
 				return
 			case <-ticker.C:
 				e.transfers.reap(false)
-				e.sessions.reap()
+			}
+		}
+	}()
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-e.done:
+				return
+			case now := <-ticker.C:
+				e.sessions.reap(now)
 			}
 		}
 	}()

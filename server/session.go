@@ -1,11 +1,15 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -14,9 +18,15 @@ import (
 )
 
 type sessionCreateParams struct {
-	Command string   `json:"command"`
-	Args    []string `json:"args"`
-	Cwd     string   `json:"cwd"`
+	Command            string            `json:"command"`
+	Args               []string          `json:"args"`
+	Cwd                string            `json:"cwd"`
+	Cols               *int              `json:"cols"`
+	Rows               *int              `json:"rows"`
+	Env                map[string]string `json:"env"`
+	IdleTimeoutSeconds *int              `json:"idle_timeout_seconds"`
+	RetentionSeconds   *int              `json:"retention_seconds"`
+	OutputLimitBytes   *int              `json:"output_limit_bytes"`
 }
 
 type sessionWriteParams struct {
@@ -26,10 +36,24 @@ type sessionWriteParams struct {
 
 type sessionReadParams struct {
 	SessionID string `json:"session_id"`
-	Offset    int64  `json:"offset"`
+	Offset    *int64 `json:"offset"`
 	MaxBytes  int    `json:"max_bytes"`
-	WaitMS    int64  `json:"wait_ms"`
+	TimeoutMS *int64 `json:"timeout_ms"`
+	SettleMS  int64  `json:"settle_ms"`
+	SinceLast bool   `json:"since_last"`
 	StripANSI bool   `json:"strip_ansi"`
+	// WaitMS is the legacy name for TimeoutMS and is used only when TimeoutMS is omitted.
+	WaitMS int64 `json:"wait_ms"`
+}
+
+// sessionConfig contains the effective settings for a new session.
+type sessionConfig struct {
+	Cols        int
+	Rows        int
+	Env         map[string]string
+	IdleTimeout time.Duration
+	Retention   time.Duration
+	OutputLimit int
 }
 
 type incompleteTerminalCleanup struct{}
@@ -39,27 +63,36 @@ func (incompleteTerminalCleanup) Error() string { return "incomplete session pro
 // Session holds the terminal, output tail, and lifecycle state independent of the write lock.
 type Session struct {
 	id, instance, command, cwd string
+	args                       []string
+	cols, rows                 int
+	idleTimeout                time.Duration
+	retention                  time.Duration
+	outputLimit                int
 	term                       terminal
-	started                    time.Time
+	created                    time.Time
 	writeMu                    sync.Mutex
+	cursorMu                   sync.Mutex
 	closeOnce                  sync.Once
 	closeErr                   error
 
-	mu          sync.Mutex
-	out         output
-	notify      chan struct{}
-	lastActive  time.Time
-	ended       time.Time
-	exitCode    int
-	closeReason string
+	mu           sync.Mutex
+	out          output
+	changed      chan struct{}
+	done         chan struct{}
+	lastActive   time.Time
+	lastOutputAt time.Time
+	ended        time.Time
+	exitCode     int
+	closeReason  string
+
+	// Protected by cursorMu.
+	cursor int64
 }
 
 // SessionManager manages session quota and reaping for a single instance.
 type SessionManager struct {
-	instance    string
-	limit       int
-	idleTimeout time.Duration
-	retention   time.Duration
+	instance string
+	limit    int
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -70,14 +103,18 @@ type SessionManager struct {
 
 func newSessionManager(instance string) *SessionManager {
 	return &SessionManager{
-		instance: instance, limit: maxSessions, idleTimeout: sessionIdleTimeout, retention: sessionRetention,
+		instance: instance, limit: maxSessions,
 		sessions: make(map[string]*Session),
 	}
 }
 
 func (m *SessionManager) create(p sessionCreateParams) (*Session, error) {
-	if p.Command == "" {
+	if strings.TrimSpace(p.Command) == "" {
 		return nil, errors.New("command must not be empty")
+	}
+	config, err := sessionConfigFromParams(p)
+	if err != nil {
+		return nil, err
 	}
 	m.mu.Lock()
 	if m.closed {
@@ -108,8 +145,8 @@ func (m *SessionManager) create(p sessionCreateParams) (*Session, error) {
 	m.mu.Unlock()
 	defer m.starts.Done()
 
-	id, start := newID(), time.Now()
-	term, err := newTerminal(p.Command, p.Args, p.Cwd)
+	id, start := newSessionID(), time.Now()
+	term, err := newTerminal(p.Command, p.Args, p.Cwd, terminalOptions{Cols: config.Cols, Rows: config.Rows, Env: config.Env})
 	now := time.Now()
 	m.mu.Lock()
 	m.starting--
@@ -119,14 +156,60 @@ func (m *SessionManager) create(p sessionCreateParams) (*Session, error) {
 		return nil, errors.New("terminal start failed; check the command, arguments, and working directory")
 	}
 	s := &Session{
-		id: id, instance: m.instance, command: p.Command, cwd: p.Cwd, term: term,
-		started: now, lastActive: now, exitCode: -1,
+		id: id, instance: m.instance, command: p.Command, cwd: p.Cwd,
+		args: append([]string{}, p.Args...), cols: config.Cols, rows: config.Rows,
+		idleTimeout: config.IdleTimeout, retention: config.Retention, outputLimit: config.OutputLimit,
+		term: term, created: now, lastActive: now, exitCode: -1,
+		out: output{limit: config.OutputLimit}, changed: make(chan struct{}), done: make(chan struct{}),
 	}
 	m.sessions[id] = s
 	m.mu.Unlock()
 	slog.Info("[session started]", "instance", m.instance, "session", id, "duration", now.Sub(start).Round(time.Millisecond))
-	go s.readOutput()
+	go s.readOutput(m)
 	return s, nil
+}
+
+func sessionConfigFromParams(p sessionCreateParams) (sessionConfig, error) {
+	config := sessionConfig{
+		Cols: terminalCols, Rows: terminalRows, Env: p.Env,
+		IdleTimeout: defaultSessionIdleTimeout, Retention: defaultSessionRetention, OutputLimit: defaultSessionOutput,
+	}
+	if p.Cols != nil {
+		config.Cols = *p.Cols
+	}
+	if p.Rows != nil {
+		config.Rows = *p.Rows
+	}
+	if p.IdleTimeoutSeconds != nil {
+		seconds := *p.IdleTimeoutSeconds
+		if seconds < 0 || seconds > int(maxSessionDuration/time.Second) {
+			return config, fmt.Errorf("idle_timeout_seconds must be between 0 and %d", maxSessionDuration/time.Second)
+		}
+		config.IdleTimeout = time.Duration(seconds) * time.Second
+	}
+	if p.RetentionSeconds != nil {
+		seconds := *p.RetentionSeconds
+		if seconds < 0 || seconds > int(maxSessionDuration/time.Second) {
+			return config, fmt.Errorf("retention_seconds must be between 0 and %d", maxSessionDuration/time.Second)
+		}
+		config.Retention = time.Duration(seconds) * time.Second
+	}
+	if p.OutputLimitBytes != nil {
+		config.OutputLimit = *p.OutputLimitBytes
+	}
+	switch {
+	case config.Cols < 1 || config.Cols > terminalSizeLimit:
+		return config, fmt.Errorf("cols must be between 1 and %d", terminalSizeLimit)
+	case config.Rows < 1 || config.Rows > terminalSizeLimit:
+		return config, fmt.Errorf("rows must be between 1 and %d", terminalSizeLimit)
+	case config.IdleTimeout < 0 || config.IdleTimeout > maxSessionDuration:
+		return config, fmt.Errorf("idle_timeout_seconds must be between 0 and %d", maxSessionDuration/time.Second)
+	case config.Retention < 0 || config.Retention > maxSessionDuration:
+		return config, fmt.Errorf("retention_seconds must be between 0 and %d", maxSessionDuration/time.Second)
+	case config.OutputLimit < minSessionOutput || config.OutputLimit > maxSessionOutput:
+		return config, fmt.Errorf("output_limit_bytes must be between %d and %d", minSessionOutput, maxSessionOutput)
+	}
+	return config, nil
 }
 
 func (m *SessionManager) get(id string) (*Session, error) {
@@ -146,34 +229,38 @@ func (m *SessionManager) list() []map[string]any {
 		sessions = append(sessions, s)
 	}
 	m.mu.Unlock()
-	sort.Slice(sessions, func(i, j int) bool { return sessions[i].started.Before(sessions[j].started) })
+	sort.Slice(sessions, func(i, j int) bool { return sessions[i].created.Before(sessions[j].created) })
 	result := make([]map[string]any, 0, len(sessions))
 	for _, s := range sessions {
 		s.mu.Lock()
-		_, _, _, end := s.out.ReadLimit(0, 0)
+		_, base, _, end := s.out.ReadLimit(0, 0)
 		result = append(result, map[string]any{
-			"session_id": s.id, "command": s.command, "cwd": s.cwd, "cols": terminalCols, "rows": terminalRows,
-			"running": s.runningLocked(), "exit_code": s.exitCode, "started_at": s.started.UTC().Format(time.RFC3339Nano),
-			"last_active_at": s.lastActive.UTC().Format(time.RFC3339Nano), "output_bytes": end,
+			"session_id": s.id, "command": s.command, "args": append([]string{}, s.args...),
+			"cwd": s.cwd, "cols": s.cols, "rows": s.rows, "running": s.runningLocked(),
+			"exit_code": s.exitCode, "created_at": s.created.Format(time.RFC3339),
+			"last_active": s.lastActive.Format(time.RFC3339), "buffered_bytes": int(end - base),
 		})
 		s.mu.Unlock()
 	}
 	return result
 }
 
-func (m *SessionManager) reap() {
-	now := time.Now()
+func (m *SessionManager) reap(now time.Time) {
 	m.mu.Lock()
 	var idle []*Session
 	for id, s := range m.sessions {
 		s.mu.Lock()
-		expired := !s.ended.IsZero() && now.Sub(s.ended) >= m.retention
-		s.mu.Unlock()
-		if expired {
+		if !s.ended.IsZero() {
+			if now.Sub(s.ended) >= s.retention {
+				s.markClosedLocked("expired")
+				delete(m.sessions, id)
+			}
+		} else if s.closeReason == "" && s.idleTimeout > 0 && now.Sub(s.lastActive) >= s.idleTimeout {
+			s.markClosedLocked("idle")
 			delete(m.sessions, id)
-		} else if s.beginClose("idle", now.Add(-m.idleTimeout)) {
 			idle = append(idle, s)
 		}
+		s.mu.Unlock()
 	}
 	m.mu.Unlock()
 	for _, s := range idle {
@@ -199,30 +286,43 @@ func (m *SessionManager) closeAll() {
 	}
 }
 
+func (m *SessionManager) removeLocked(s *Session) {
+	if m.sessions[s.id] == s {
+		delete(m.sessions, s.id)
+	}
+}
+
 func (s *Session) runningLocked() bool {
 	return s.ended.IsZero() && s.closeReason == ""
 }
 
-func (s *Session) notifyLocked() {
-	if s.notify == nil {
-		return
+func (s *Session) changedLocked() chan struct{} {
+	if s.changed == nil {
+		s.changed = make(chan struct{})
 	}
-	select {
-	case s.notify <- struct{}{}:
-	default:
-	}
-	// Close the current notification channel so all readers waiting in the same round recheck state.
-	close(s.notify)
-	s.notify = nil
+	return s.changed
 }
 
-func (s *Session) readOutput() {
+func (s *Session) notifyLocked() {
+	close(s.changedLocked())
+	s.changed = make(chan struct{})
+}
+
+func (s *Session) markClosedLocked(reason string) {
+	if s.closeReason == "" {
+		s.closeReason = reason
+		s.notifyLocked()
+	}
+}
+
+func (s *Session) readOutput(m *SessionManager) {
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := s.term.Read(buf)
 		if n > 0 {
 			s.mu.Lock()
 			_, _ = s.out.Write(buf[:n])
+			s.lastOutputAt = time.Now()
 			s.notifyLocked()
 			s.mu.Unlock()
 		}
@@ -232,11 +332,19 @@ func (s *Session) readOutput() {
 	}
 	code, waitErr := s.term.Wait()
 	_ = s.closeTerminal()
+	if s.retention == 0 {
+		m.mu.Lock()
+	}
 	s.mu.Lock()
 	s.ended, s.exitCode = time.Now(), code
-	reason, duration := s.closeReason, s.ended.Sub(s.started).Round(time.Millisecond)
+	reason, duration := s.closeReason, s.ended.Sub(s.created).Round(time.Millisecond)
 	s.notifyLocked()
+	close(s.done)
 	s.mu.Unlock()
+	if s.retention == 0 {
+		m.removeLocked(s)
+		m.mu.Unlock()
+	}
 	if reason == "" {
 		reason = "natural"
 		if waitErr != nil {
@@ -304,70 +412,104 @@ func sessionWriteError(code, message string, n int) *protocol.Error {
 	return &protocol.Error{Code: code, Message: message, Data: map[string]any{"bytes_written": n}}
 }
 
-func (s *Session) read(p sessionReadParams) map[string]any {
-	limit := min(p.MaxBytes, defaultReadLimit)
-	if limit == 0 {
+func (s *Session) read(p sessionReadParams) (map[string]any, error) {
+	timeoutMS := int64(0)
+	if p.TimeoutMS != nil {
+		timeoutMS = *p.TimeoutMS
+	} else {
+		timeoutMS = p.WaitMS
+	}
+	timeoutMS = min(max(timeoutMS, 0), int64(maxReadTimeout/time.Millisecond))
+	settleMS := min(max(p.SettleMS, 0), int64(maxReadSettle/time.Millisecond))
+	deadline := time.Now().Add(time.Duration(timeoutMS) * time.Millisecond)
+	settle := time.Duration(settleMS) * time.Millisecond
+
+	var requested int64
+	useCursor := p.SinceLast && p.Offset == nil
+	if p.Offset != nil {
+		if *p.Offset < 0 {
+			return nil, errors.New("offset must not be negative")
+		}
+		requested = *p.Offset
+	} else if useCursor {
+		if !s.cursorMu.TryLock() {
+			return nil, &protocol.Error{Code: "SESSION_CURSOR_BUSY", Message: "another cursor read is in progress for this session"}
+		}
+		defer s.cursorMu.Unlock()
+		requested = s.cursor
+	}
+	limit := min(p.MaxBytes, maxReadLimit)
+	if limit <= 0 {
 		limit = defaultReadLimit
 	}
-	expired := p.WaitMS == 0
-	var deadline <-chan time.Time
-	if !expired {
-		timer := time.NewTimer(time.Duration(min(p.WaitMS, maxWaitMS)) * time.Millisecond)
-		defer timer.Stop()
-		deadline = timer.C
-	}
+
+	s.mu.Lock()
 	for {
-		s.mu.Lock()
 		_, base, _, end := s.out.ReadLimit(0, 0)
-		truncated, running := p.Offset < base, s.runningLocked()
-		if p.Offset < end || truncated || !running || expired {
-			data, start, _, _ := s.out.ReadLimit(p.Offset, limit+utf8.UTFMax-1)
-			n := utf8PageLen(data, limit, s.ended.IsZero())
-			if n > 0 {
+		// An offset beyond the current end starts at the tail, even when waiting.
+		requested = min(requested, end)
+		offset := max(requested, base)
+		available := end - offset
+		running := s.runningLocked()
+		wake := deadline
+		if quiet := s.lastOutputAt.Add(settle); available > 0 && settle > 0 && quiet.Before(wake) {
+			wake = quiet
+		}
+		if !running || available >= int64(limit) || (available > 0 && settle <= 0) || !time.Now().Before(wake) {
+			data, start, _, end := s.out.ReadLimit(offset, limit+utf8.UTFMax-1)
+			chunk := sessionOutputChunk(data, limit, running)
+			next := start + int64(len(chunk))
+			if len(chunk) > 0 {
 				s.lastActive = time.Now()
 			}
-			code := s.exitCode
-			s.mu.Unlock()
-			data = data[:n]
+			if useCursor {
+				s.cursor = next
+			}
+			truncated, code := requested < base, s.exitCode
 			if p.StripANSI {
-				data = stripSessionANSI(data)
+				chunk = stripSessionANSI(chunk)
 			}
-			return map[string]any{
-				"session_id": s.id, "output": string(data), "next_offset": max(p.Offset, start) + int64(n),
-				"base_offset": base, "truncated": truncated, "running": running, "exit_code": code,
+			result := map[string]any{
+				"session_id": s.id, "output": string(chunk), "next_offset": next,
+				"base_offset": base, "truncated": truncated, "running": running,
+				"exit_code": code, "pending_bytes": end - next,
 			}
+			s.mu.Unlock()
+			return result, nil
 		}
-		if s.notify == nil {
-			s.notify = make(chan struct{}, 1)
-		}
-		notify := s.notify
+		changed := s.changedLocked()
+		timer := time.NewTimer(time.Until(wake))
 		s.mu.Unlock()
 		select {
-		case <-notify:
-		case <-deadline:
-			expired = true
+		case <-changed:
+		case <-timer.C:
 		}
+		timer.Stop()
+		s.mu.Lock()
 	}
 }
 
-func utf8PageLen(data []byte, limit int, mayGrow bool) int {
-	n := min(len(data), limit)
-	for i := n - 1; i >= max(0, n-utf8.UTFMax+1); i-- {
-		if !utf8.RuneStart(data[i]) {
-			continue
-		}
-		if !utf8.FullRune(data[i:n]) {
-			if !utf8.FullRune(data[i:]) {
-				if mayGrow {
-					return i
-				}
-			} else if _, size := utf8.DecodeRune(data[i:]); i+size > n {
-				return i
-			}
-		}
-		break
+// sessionOutputChunk returns at most limit bytes without cutting a complete
+// UTF-8 character when the session may still produce more output.
+func sessionOutputChunk(data []byte, limit int, running bool) []byte {
+	chunk := data[:min(len(data), limit)]
+	if len(chunk) == limit && (len(data) > limit || running) {
+		chunk = trimPartialRune(chunk)
 	}
-	return n
+	return chunk
+}
+
+func trimPartialRune(chunk []byte) []byte {
+	for start := len(chunk) - 1; start >= max(0, len(chunk)-utf8.UTFMax); start-- {
+		if utf8.RuneStart(chunk[start]) {
+			// If the first rune does not fit, keep the bytes to make progress.
+			if start > 0 && !utf8.FullRune(chunk[start:]) {
+				return chunk[:start]
+			}
+			break
+		}
+	}
+	return chunk
 }
 
 func stripSessionANSI(data []byte) []byte {
@@ -423,6 +565,14 @@ func stripSessionANSI(data []byte) []byte {
 	return result
 }
 
+func newSessionID() string {
+	var value [8]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return fmt.Sprintf("session-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(value[:])
+}
+
 func (m *SessionManager) request(req protocol.Message) (any, error) {
 	invalid := errors.New("invalid session request parameters")
 	switch req.Method {
@@ -435,7 +585,12 @@ func (m *SessionManager) request(req protocol.Message) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"session_id": s.id, "command": p.Command, "args": append([]string{}, p.Args...), "cwd": p.Cwd, "cols": terminalCols, "rows": terminalRows}, nil
+		return map[string]any{
+			"session_id": s.id, "command": s.command, "cols": s.cols, "rows": s.rows,
+			"idle_timeout_seconds": int(s.idleTimeout / time.Second),
+			"retention_seconds":    int(s.retention / time.Second),
+			"output_limit_bytes":   s.outputLimit,
+		}, nil
 	case "session.write":
 		var p sessionWriteParams
 		if json.Unmarshal(req.Params, &p) != nil {
@@ -452,14 +607,17 @@ func (m *SessionManager) request(req protocol.Message) (any, error) {
 		return map[string]any{"session_id": s.id, "bytes_written": n}, nil
 	case "session.read":
 		var p sessionReadParams
-		if json.Unmarshal(req.Params, &p) != nil || p.Offset < 0 || p.MaxBytes < 0 || p.WaitMS < 0 {
+		if json.Unmarshal(req.Params, &p) != nil {
+			return nil, invalid
+		}
+		if p.Offset != nil && *p.Offset < 0 {
 			return nil, invalid
 		}
 		s, err := m.get(p.SessionID)
 		if err != nil {
 			return nil, err
 		}
-		return s.read(p), nil
+		return s.read(p)
 	case "session.close":
 		var p struct {
 			SessionID string `json:"session_id"`
@@ -472,15 +630,27 @@ func (m *SessionManager) request(req protocol.Message) (any, error) {
 			return nil, err
 		}
 		s.beginClose("requested", time.Time{})
-		err = s.closeTerminal()
-		result := map[string]any{"session_id": s.id, "closed": true, "cleanup_incomplete": err != nil}
-		var incomplete incompleteTerminalCleanup
-		if err != nil && !errors.As(err, &incomplete) {
+		closeErr := s.closeTerminal()
+		incomplete := closeErr != nil
+		timer := time.NewTimer(closeSessionTimeout)
+		select {
+		case <-s.done:
+		case <-timer.C:
+			incomplete = true
+		}
+		timer.Stop()
+		m.mu.Lock()
+		m.removeLocked(s)
+		m.mu.Unlock()
+		result := map[string]any{"session_id": s.id, "closed": true, "cleanup_incomplete": incomplete}
+		var cleanup incompleteTerminalCleanup
+		if closeErr != nil && !errors.As(closeErr, &cleanup) {
 			return nil, &protocol.Error{Code: "SESSION_CLEANUP_INCOMPLETE", Message: "terminal cleanup failed", Data: result}
 		}
 		return result, nil
 	case "session.list":
-		return map[string]any{"sessions": m.list()}, nil
+		sessions := m.list()
+		return map[string]any{"sessions": sessions, "count": len(sessions)}, nil
 	default:
 		return nil, &protocol.Error{Code: "METHOD_NOT_FOUND", Message: "unknown session method"}
 	}

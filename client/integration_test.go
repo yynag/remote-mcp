@@ -253,9 +253,9 @@ func runRealSession(t *testing.T, mcp *mcpStream, instanceID string) {
 		t.Fatalf("unexpected session_write byte count: %v", written)
 	}
 
-	read := func(offset float64, waitMS int) (string, float64) {
+	read := func(offset float64, timeoutMS int) (string, float64) {
 		result := callTool(t, mcp, "session_read", map[string]any{
-			"instance_id": instanceID, "session_id": sessionID, "offset": offset, "wait_ms": waitMS,
+			"instance_id": instanceID, "session_id": sessionID, "offset": offset, "timeout_ms": timeoutMS,
 		})
 		page, outputOK := result["output"].(string)
 		next, offsetOK := result["next_offset"].(float64)
@@ -266,11 +266,11 @@ func runRealSession(t *testing.T, mcp *mcpStream, instanceID string) {
 	}
 	var output strings.Builder
 	var offset float64
-	waitMS := 2000
+	timeoutMS := 2000
 	deadline := time.Now().Add(3 * time.Second)
 	// Prompt, input echo, and command output may arrive in chunks; treat only the marker on its own line as command output.
 	for {
-		page, next := read(offset, waitMS)
+		page, next := read(offset, timeoutMS)
 		output.WriteString(page)
 		offset = next
 		if strings.Contains("\n"+strings.ReplaceAll(output.String(), "\r\n", "\n"), "\n"+marker+"\n") {
@@ -279,7 +279,7 @@ func runRealSession(t *testing.T, mcp *mcpStream, instanceID string) {
 		if time.Now().After(deadline) {
 			t.Fatalf("session_read did not find command output %q; read %q", marker, output.String())
 		}
-		waitMS = 500
+		timeoutMS = 500
 	}
 	if offset <= 0 {
 		t.Fatalf("session_read next_offset = %v, want greater than 0", offset)

@@ -11,6 +11,8 @@ import (
 	mcpserver "github.com/mark3labs/mcp-go/server"
 )
 
+const stdioWorkerCount = 64
+
 func main() {
 	options, err := ParseArgs(os.Args[1:])
 	if err != nil {
@@ -28,6 +30,7 @@ func main() {
 	defer bridge.Close()
 	server := NewMCPServer(bridge)
 	stdio := mcpserver.NewStdioServer(server)
+	mcpserver.WithWorkerPoolSize(stdioWorkerCount)(stdio)
 	if err = stdio.Listen(ctx, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

@@ -18,6 +18,9 @@ import (
 
 var releasePseudoConsole = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReleasePseudoConsole")
 
+// terminalSizeLimit is the largest COORD dimension ConPTY can represent.
+const terminalSizeLimit = 32767
+
 type windowsTerminal struct {
 	hpc    windows.Handle
 	job    windows.Handle
@@ -35,9 +38,18 @@ type windowsTerminal struct {
 	closeErr    error
 }
 
-func newTerminal(command string, args []string, cwd string) (_ terminal, retErr error) {
+func newTerminal(command string, args []string, cwd string, opts terminalOptions) (_ terminal, retErr error) {
 	if command == "" {
 		return nil, errors.New("terminal command is empty")
+	}
+	resolved := resolveCommand(command, cwd, opts.Env)
+	var appName *uint16
+	var err error
+	if resolved != command {
+		appName, err = windows.UTF16PtrFromString(resolved)
+		if err != nil {
+			return nil, fmt.Errorf("encode executable path: %w", err)
+		}
 	}
 	argv := make([]string, 1+len(args))
 	argv[0] = syscall.EscapeArg(command)
@@ -55,6 +67,7 @@ func newTerminal(command string, args []string, cwd string) (_ terminal, retErr 
 			return nil, fmt.Errorf("encode working directory: %w", err)
 		}
 	}
+	envBlock := environmentBlock(mergedEnvironment(opts.Env))
 
 	var ptyIn, hostIn, hostOut, ptyOut, hpc, job windows.Handle
 	var pi windows.ProcessInformation
@@ -97,12 +110,13 @@ func newTerminal(command string, args []string, cwd string) (_ terminal, retErr 
 	if err := windows.CreatePipe(&hostOut, &ptyOut, nil, 0); err != nil {
 		return nil, fmt.Errorf("CreatePipe (ConPTY output): %w", err)
 	}
-	if err := windows.CreatePseudoConsole(windows.Coord{X: terminalCols, Y: terminalRows}, ptyIn, ptyOut, 0, &hpc); err != nil {
+	if err := windows.CreatePseudoConsole(windows.Coord{X: int16(opts.Cols), Y: int16(opts.Rows)}, ptyIn, ptyOut, 0, &hpc); err != nil {
 		return nil, fmt.Errorf("CreatePseudoConsole: %w", err)
 	}
-	if err := startConPTYProcess(hpc, cmdLine, dir, &pi); err != nil {
+	if err := startConPTYProcess(hpc, appName, cmdLine, dir, &envBlock[0], &pi); err != nil {
 		return nil, err
 	}
+	runtime.KeepAlive(envBlock)
 	// Assign to the job before running user code so child processes do not start before assignment.
 	if err := windows.AssignProcessToJobObject(job, pi.Process); err != nil {
 		return nil, fmt.Errorf("AssignProcessToJobObject (ConPTY): %w", err)
@@ -179,7 +193,7 @@ func closeConPTYJob(job windows.Handle) error {
 	return err
 }
 
-func startConPTYProcess(hpc windows.Handle, cmdLine, dir *uint16, pi *windows.ProcessInformation) error {
+func startConPTYProcess(hpc windows.Handle, appName, cmdLine, dir, environment *uint16, pi *windows.ProcessInformation) error {
 	attrs, err := windows.NewProcThreadAttributeList(1)
 	if err != nil {
 		return fmt.Errorf("NewProcThreadAttributeList: %w", err)
@@ -193,7 +207,7 @@ func startConPTYProcess(hpc windows.Handle, cmdLine, dir *uint16, pi *windows.Pr
 	siEx := windows.StartupInfoEx{ProcThreadAttributeList: attrs.List()}
 	siEx.StartupInfo.Cb = uint32(unsafe.Sizeof(siEx))
 	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_SUSPENDED)
-	if err := windows.CreateProcess(nil, cmdLine, nil, nil, false, flags, nil, dir, &siEx.StartupInfo, pi); err != nil {
+	if err := windows.CreateProcess(appName, cmdLine, nil, nil, false, flags, environment, dir, &siEx.StartupInfo, pi); err != nil {
 		return fmt.Errorf("CreateProcess (ConPTY): %w", err)
 	}
 	return nil
