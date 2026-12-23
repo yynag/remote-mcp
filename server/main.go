@@ -12,18 +12,20 @@ import (
 	"syscall"
 	"time"
 
+	"remote-mcp/internal/logging"
 	"remote-mcp/internal/protocol"
 )
 
 func main() {
 	config := flag.String("config", "config.yaml", "server YAML configuration file path")
-	debug := flag.Bool("debug", false, "enable DEBUG logging")
+	logLevel := flag.String("log-level", "info", "log level: debug, info, warn, or error")
 	flag.Parse()
-	level := slog.LevelInfo
-	if *debug {
-		level = slog.LevelDebug
+	level, err := logging.ParseLevel(*logLevel)
+	if err != nil {
+		slog.Error("[startup failed] invalid log level", "value", *logLevel, "error", err)
+		os.Exit(1)
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+	logging.SetDefault(level)
 	log.SetFlags(0)
 	log.SetPrefix("[remote-mcp-server] ")
 	log.SetOutput(slog.NewLogLogger(slog.Default().Handler(), slog.LevelInfo).Writer())

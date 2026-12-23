@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	mcpserver "github.com/mark3labs/mcp-go/server"
+	"remote-mcp/internal/logging"
 )
 
 const stdioWorkerCount = 64
@@ -19,6 +20,7 @@ func main() {
 		slog.Error(err.Error())
 		os.Exit(1)
 	}
+	logging.SetDefault(options.LogLevel)
 	bridge := NewBridge(options)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

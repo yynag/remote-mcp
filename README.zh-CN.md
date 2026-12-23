@@ -43,6 +43,8 @@ gateway: ""
 ./build/remote-mcp-client --gateway 127.0.0.1:9098
 ```
 
+三个二进制均支持 `--log-level debug|info|warn|error`（默认 `info`），日志写入 stderr。
+
 client 也可以直连：
 
 ```bash

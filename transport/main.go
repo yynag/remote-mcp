@@ -10,17 +10,20 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"remote-mcp/internal/logging"
 )
 
 func main() {
 	listen := flag.String("listen", ":9098", "listen address")
-	debug := flag.Bool("debug", false, "enable DEBUG logging")
+	logLevel := flag.String("log-level", "info", "log level: debug, info, warn, or error")
 	flag.Parse()
-	level := slog.LevelInfo
-	if *debug {
-		level = slog.LevelDebug
+	level, err := logging.ParseLevel(*logLevel)
+	if err != nil {
+		slog.Error("[startup failed] invalid log level", "value", *logLevel, "error", err)
+		os.Exit(1)
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+	logging.SetDefault(level)
 	log.SetFlags(0)
 	log.SetOutput(slog.NewLogLogger(slog.Default().Handler(), slog.LevelInfo).Writer())
 	if flag.NArg() != 0 {

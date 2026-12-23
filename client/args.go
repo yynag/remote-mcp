@@ -3,27 +3,82 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
 
 	"remote-mcp/internal/endpoint"
+	"remote-mcp/internal/logging"
 )
 
 // Options holds the parsed client startup arguments.
 type Options struct {
-	Gateway bool
-	URLs    []string
+	Gateway  bool
+	URLs     []string
+	LogLevel slog.Level
 }
 
-// ParseArgs parses either --gateway or --remotes. Exactly one must be present.
+// ParseArgs parses either --gateway or --remotes, plus an optional --log-level.
+// Exactly one connection flag must be present.
 func ParseArgs(args []string) (Options, error) {
-	if len(args) != 2 || (args[0] != "--gateway" && args[0] != "--remotes") || args[1] == "" {
-		return Options{}, fmt.Errorf("usage: remote-mcp --gateway HOST:PORT | --remotes HOST:PORT,HOST:PORT (IPv6 addresses use brackets)")
+	var (
+		gateway, remotes       string
+		hasGateway, hasRemotes bool
+		level                  = slog.LevelInfo
+		hasLevel               bool
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--log-level" || strings.HasPrefix(arg, "--log-level=") {
+			value := strings.TrimPrefix(arg, "--log-level=")
+			if arg == "--log-level" {
+				if i+1 >= len(args) {
+					return Options{}, fmt.Errorf("--log-level requires a value")
+				}
+				i++
+				value = args[i]
+			}
+			if hasLevel {
+				return Options{}, fmt.Errorf("--log-level specified more than once")
+			}
+			parsed, err := logging.ParseLevel(value)
+			if err != nil {
+				return Options{}, err
+			}
+			level, hasLevel = parsed, true
+			continue
+		}
+		switch arg {
+		case "--gateway", "--remotes":
+			if i+1 >= len(args) {
+				return Options{}, fmt.Errorf("%s requires a value\n%s", arg, usageText)
+			}
+			i++
+			if arg == "--gateway" {
+				if hasGateway {
+					return Options{}, fmt.Errorf("--gateway specified more than once")
+				}
+				hasGateway, gateway = true, args[i]
+			} else {
+				if hasRemotes {
+					return Options{}, fmt.Errorf("--remotes specified more than once")
+				}
+				hasRemotes, remotes = true, args[i]
+			}
+		default:
+			return Options{}, fmt.Errorf("unknown argument %q", arg)
+		}
 	}
-	values := []string{args[1]}
+	if hasGateway && hasRemotes {
+		return Options{}, fmt.Errorf("--gateway and --remotes are mutually exclusive\n%s", usageText)
+	}
+	if !hasGateway && !hasRemotes {
+		return Options{}, fmt.Errorf("%s", usageText)
+	}
+	values := []string{gateway}
 	path := "/client"
-	if args[0] == "--remotes" {
-		values = strings.Split(args[1], ",")
+	if hasRemotes {
+		values = strings.Split(remotes, ",")
 		path = "/ws"
 	}
 	seen := make(map[string]struct{}, len(values))
@@ -50,5 +105,7 @@ func ParseArgs(args []string) (Options, error) {
 	if len(urls) == 0 {
 		return Options{}, fmt.Errorf("no valid connection address")
 	}
-	return Options{Gateway: args[0] == "--gateway", URLs: urls}, nil
+	return Options{Gateway: hasGateway, URLs: urls, LogLevel: level}, nil
 }
+
+const usageText = "usage: remote-mcp [--log-level LEVEL] --gateway HOST:PORT | --remotes HOST:PORT,HOST:PORT (IPv6 addresses use brackets)"

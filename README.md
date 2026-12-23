@@ -48,6 +48,8 @@ Start the components:
 ./build/remote-mcp-client --gateway 127.0.0.1:9098
 ```
 
+All three binaries support `--log-level debug|info|warn|error` (default `info`); logs are written to stderr.
+
 The client can also connect directly:
 
 ```bash
